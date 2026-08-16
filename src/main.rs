@@ -487,6 +487,62 @@ fn now_string() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+fn agent_debug_env_enabled() -> bool {
+    matches!(
+        std::env::var("AGENT_DEBUG_ENV").as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("YES")
+    )
+}
+
+async fn maybe_dump_agent_debug_context(agent_id: &str) {
+    if !agent_debug_env_enabled() {
+        return;
+    }
+    if let Err(error) = tokio::fs::create_dir_all("/tmp").await {
+        tracing::warn!(error = %error, "failed to create debug directory");
+        return;
+    }
+    let cwd = std::env::current_dir()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|error| format!("<unavailable: {error}>"));
+    let path = std::env::var("PATH").unwrap_or_else(|_| "<unset>".to_owned());
+    let home = std::env::var("HOME").unwrap_or_else(|_| "<unset>".to_owned());
+    let tmpdir = std::env::var("TMPDIR").unwrap_or_else(|_| "<unset>".to_owned());
+    let payload = format!(
+        "[{}] agent_id={agent_id} event=start\nPATH={path}\nHOME={home}\nTMPDIR={tmpdir}\nCWD={cwd}\n\n",
+        now_string()
+    );
+    let file = format!("/tmp/fleetctl-agent-debug-{agent_id}.log");
+    if let Err(error) = write_agent_debug_payload(&file, &payload).await {
+        tracing::warn!(path = %file, error = %error, "failed to write agent debug context");
+    }
+}
+
+async fn append_agent_debug_event(agent_id: &str, event: &str, detail: &str) {
+    if !agent_debug_env_enabled() {
+        return;
+    }
+    let payload = format!(
+        "[{}] agent_id={agent_id} event={event}\n{detail}\n\n",
+        now_string()
+    );
+    let file = format!("/tmp/fleetctl-agent-debug-{agent_id}.log");
+    if let Err(error) = write_agent_debug_payload(&file, &payload).await {
+        tracing::warn!(path = %file, error = %error, "failed to append agent debug event");
+    }
+}
+
+async fn write_agent_debug_payload(path: &str, payload: &str) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut handle = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .await?;
+    handle.write_all(payload.as_bytes()).await
+}
+
 mod crypto {
     use std::{
         collections::HashMap,
@@ -1858,7 +1914,8 @@ mod engine {
         DiagnosticCommand, EnqueueArgs, LogsArgs, MAX_AGENT_CHUNK_ENTRIES,
         MAX_COMMAND_OUTPUT_BASE64, MAX_LOG_BATCH_ENTRIES, MAX_LOG_CHUNK_BYTES,
         MAX_LOG_CHUNK_ENTRIES, PaginatedPayload, PaginatedResponse, ServerArgs, WireRequest,
-        WireResponse, crypto, diagnostic,
+        WireResponse, append_agent_debug_event, crypto, diagnostic,
+        maybe_dump_agent_debug_context,
         protocol::{self, PacketRole, SecureClient},
         require_absolute, storage, telemetry, validate_agent_id, validate_diagnostic_command,
     };
@@ -2311,6 +2368,7 @@ mod engine {
             }
         };
         validate_agent_id(&agent_id)?;
+        maybe_dump_agent_debug_context(&agent_id).await;
         let client = build_client(
             &args.server,
             args.server_name.as_deref(),
@@ -2370,10 +2428,27 @@ mod engine {
         collector.commit(prepared.next_cursor).await?;
 
         if let Some(command) = command {
+            append_agent_debug_event(
+                collector.agent_id(),
+                "command_received",
+                &format!("command_id={}\ncommand={:?}", command.id, command.command),
+            )
+            .await;
             let result = match diagnostic::execute(&command.command, collector.log_files()).await {
                 Ok(output) => CommandResult::from_text(true, output),
                 Err(error) => CommandResult::from_text(false, error.to_string()),
             };
+            append_agent_debug_event(
+                collector.agent_id(),
+                "command_executed",
+                &format!(
+                    "command_id={}\nsuccess={}\noutput_base64_len={}",
+                    command.id,
+                    result.success,
+                    result.output_base64.len()
+                ),
+            )
+            .await;
             match client
                 .request(&WireRequest::CommandResult {
                     agent_id: collector.agent_id().to_owned(),
@@ -2385,10 +2460,22 @@ mod engine {
             {
                 WireResponse::Acknowledged => {}
                 WireResponse::Error { code, message } => {
+                    append_agent_debug_event(
+                        collector.agent_id(),
+                        "command_submit_error",
+                        &format!("command_id={}\ncode={code}\nmessage={message}", command.id),
+                    )
+                    .await;
                     bail!("server rejected command result: {code}: {message}")
                 }
                 response => bail!("unexpected command result response: {response:?}"),
             }
+            append_agent_debug_event(
+            collector.agent_id(),
+            "command_submitted",
+            &format!("command_id={}", command.id),
+            )
+            .await;
         }
         info!(
             agent_id = collector.agent_id(),
